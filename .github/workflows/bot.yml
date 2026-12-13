@@ -1,0 +1,41 @@
+name: bot
+permissions:
+  actions: write
+
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: shoghl-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: run bot
+        run: |
+          FILE=bot.py
+          if [ ! -f "$FILE" ]; then FILE=bot.py.txt; fi
+          echo "running $FILE"
+          START=$(date +%s)
+          timeout 21000 python "$FILE" || true
+          RAN=$(( $(date +%s) - START ))
+          echo "ran for ${RAN}s"
+          if [ "$RAN" -ge 300 ]; then
+            GH_TOKEN=${{ github.token }} gh workflow run bot.yml || true
+          else
+            echo "stopped too early, not restarting"
+          fi
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          FULL_ACCESS_IDS: ${{ secrets.FULL_ACCESS_IDS }}
