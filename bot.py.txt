@@ -1,0 +1,1029 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+بوت تيليجرام «شغل من النت» - تعليم الناس في مصر يبدأوا يكسبوا من النت.
+
+التشغيل:
+    export TELEGRAM_BOT_TOKEN="التوكن بتاعك"
+    python bot.py
+
+للتشغيل أونلاين (ويب هوك):
+    export TELEGRAM_BOT_TOKEN="التوكن"
+    export WEBHOOK_URL="https://اسم-الخدمة.onrender.com"
+    python bot.py
+
+كل المحتوى مكتوب جوه الملف. مفيش أي API مدفوع ولا خدمة خارجية،
+فالتشغيل مش بيكلف حاجة.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import re
+import sqlite3
+import sys
+from calendar import monthrange
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+# ---------------------------------------------------------------------------
+# الإعدادات
+# ---------------------------------------------------------------------------
+
+TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
+DB_PATH = os.environ.get("BOT_DB_PATH", "shoghl.db")
+
+# حساب المطور على تيليجرام. صاحب البوت هو اللي بيقدر يفتح الأجزاء المدفوعة.
+# غيّر اليوزرنيم من هنا وبس لو اتغير.
+DEVELOPER_USERNAME = "MOHAB_EL_JOKER"
+
+# الجزء المدفوع بيتكون من جزئين. الأرقام ومواعيدها بتتسجل في GitHub Actions Secret.
+# أمثلة للصيغة: 123456789 | 987654321:roadmap:2027-01-11 | 111:all
+FULL_ACCESS_IDS = os.environ.get("FULL_ACCESS_IDS", "")
+
+PART_IDS = ("roadmap", "templates")
+PART_TITLES = {
+    "roadmap": "خطة الوصول لأول شغلانة",
+    "templates": "قوالب الرسائل",
+}
+PART_ALIASES = {
+    "roadmap": "roadmap", "خطة": "roadmap", "الخطة": "roadmap",
+    "خطه": "roadmap", "الخطه": "roadmap", "خطة الوصول": "roadmap",
+    "templates": "templates", "template": "templates", "قوالب": "templates",
+    "القوالب": "templates", "قوالب الرسائل": "templates", "تمبلت": "templates",
+}
+ALL_ALIASES = {"all", "الكل", "كل"}
+
+CAIRO = ZoneInfo("Africa/Cairo")
+
+OPEN_USAGE = (
+    "مثال: /open 123456789 قوالب شهر\n"
+    "الأجزاء: خطة، قوالب، أو الكل.\n"
+    "المدة: دقيقة، ساعة، يوم، أسبوع، شهر، سنة، أو عدد أيام زي 30."
+)
+CLOSE_USAGE = "مثال: /close 123456789 قوالب، أو /close 123456789 عشان تقفل الكل."
+
+# تيليجرام بيسمح بـ 4096 حرف في الرسالة. بنسيب هامش أمان.
+MAX_MESSAGE_CHARS = 3800
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("shoghl-bot")
+
+WELCOME = (
+    "أهلًا 👋\n\n"
+    "أنا «شغل من النت».\n"
+    "هشرحلك إزاي تبدأ تكسب من النت وانت في مصر، من غير خبرة، ومن غير ما تدفع حاجة.\n\n"
+    "المحتوى المجاني مفتوح للكل: الشغل إيه بالظبط، محتاج إيه، فين تلاقيه، وأول خطوات.\n\n"
+    "على فكرة: مفيش دخل مضمون في أي مجال، ومفيش حد هيضمنلك شغل. اللي هنا معلومات صح وخطوات عملية."
+)
+
+FIELDS_TEXT = "اختار المجال اللي يهمك 👇"
+
+LOCKED_TEXT = "الجزء ده بيتفتح بكلمة مع المطور"
+
+NOT_OWNER_TEXT = "الأمر ده للمطور بس 👨‍💻"
+
+HELP_TEXT = (
+    "طريقة استخدام البوت:\n\n"
+    "• اختار مجال، وهتلاقي شرح مجاني كامل: الشغل إيه، محتاج إيه، فين تلاقيه، وأول خطوات.\n"
+    "• «💸 الفلوس في مصر»: إزاي بتتقبض من كل منصة، وإيه اللي بيوقف الفلوس.\n"
+    "• «🔒 الجزء المدفوع»: خطة الوصول لأول شغلانة مدفوعة، وقوالب الرسائل الجاهزة.\n"
+    "• /id بيوريك رقمك في تيليجرام، لو محتاج تبعته للمطور.\n"
+    "• /start يرجّعك من الأول."
+)
+
+
+# ---------------------------------------------------------------------------
+# أدوات صغيرة
+# ---------------------------------------------------------------------------
+
+
+def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
+    """يقسم نص طويل على رسايل من غير ما يقطع سطر في نصه."""
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        # سطر أطول من الحد نفسه (زي لينك طويل) بنقطعه إجبارياً
+        while len(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > limit and current:
+            parts.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        parts.append(current)
+    return parts
+
+
+def developer_url() -> str:
+    return f"https://t.me/{DEVELOPER_USERNAME.lstrip('@')}"
+
+
+def developer_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("👨‍💻 المطور", url=developer_url())]]
+    )
+
+
+async def reply_chunks(message: Any, text: str, **kwargs: Any) -> None:
+    """يبعت نص طويل على أكتر من رسالة، والمفاتيح (زي الأزرار) مع آخر واحدة."""
+    parts = split_message(text)
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        await message.reply_text(part, **(kwargs if last else {}))
+
+
+def part_title(part_id: str) -> str:
+    return PART_TITLES[part_id]
+
+
+# ---------------------------------------------------------------------------
+# قاعدة البيانات
+# ---------------------------------------------------------------------------
+
+
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id    INTEGER PRIMARY KEY,
+                username   TEXT,
+                first_name TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+            """
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS timed_grants (
+                user_id INTEGER NOT NULL,
+                part TEXT NOT NULL,
+                expiry TEXT NOT NULL,
+                cutoff REAL,
+                PRIMARY KEY (user_id, part)
+            )"""
+        )
+        if 'FULL_ACCESS_IDS' in os.environ:
+            # الـ Secret هو النسخة اللي بنرجع لها مع كل تشغيل على GitHub.
+            write_grants(conn, parse_grants(FULL_ACCESS_IDS, now_utc().timestamp()))
+
+
+def ensure_user(user_id: int, username: str = "", first_name: str = "") -> None:
+    with db() as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, username, first_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = excluded.first_name
+            """,
+            (user_id, username, first_name),
+        )
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_user_id(raw: str) -> int | None:
+    raw = raw.strip()
+    if not 1 <= len(raw) <= 16 or not raw.isdecimal():
+        return None
+    value = int(raw)
+    return value if 0 < value < 2**52 else None
+
+
+def part_ids(raw: str, *, aliases: bool = False) -> tuple[str, ...]:
+    raw = ' '.join(raw.casefold().split()).replace('،', ',')
+    if raw in (ALL_ALIASES if aliases else {'all'}):
+        return PART_IDS
+    parts = [part.strip() for part in raw.split(',')]
+    if aliases:
+        parts = [PART_ALIASES.get(part, '') for part in parts]
+    if not all(part in PART_IDS for part in parts):
+        return ()
+    return tuple(p for p in PART_IDS if p in parts)
+
+
+def expiry_cutoff(value: str) -> float:
+    if not value:
+        return float('inf')
+    if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+        # تاريخ اليوم الأخير بيتحسب بتوقيت مصر، لحد بداية اليوم اللي بعده.
+        day = date.fromisoformat(value) + timedelta(days=1)
+        return datetime.combine(day, time.min, tzinfo=CAIRO).timestamp()
+    if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', value):
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+    raise ValueError('invalid expiry')
+
+
+def parse_grants(value: str, now: float) -> dict[tuple[int, str], str]:
+    grants: dict[tuple[int, str], str] = {}
+    for line in re.split(r'[|\r\n]+', value):
+        line = line.strip()
+        if not line or line == '-':
+            continue
+        parts = line.split(':', 2)
+        # الصيغة القديمة كانت بتقبل كمان أرقام مفصولة بفواصل.
+        if len(parts) == 1 and ',' in line:
+            legacy_ids = [parse_user_id(p) for p in line.split(',')]
+            if all(uid is not None for uid in legacy_ids):
+                for uid in legacy_ids:
+                    for pid in PART_IDS:
+                        grants[uid, pid] = ''
+            continue
+        uid = parse_user_id(parts[0])
+        wanted = part_ids(parts[1]) if len(parts) >= 2 else PART_IDS
+        end = parts[2].strip() if len(parts) == 3 else ''
+        if uid is None or not wanted or (len(parts) == 3 and not end):
+            continue
+        try:
+            until = expiry_cutoff(end)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if until <= now:
+            continue
+        for pid in wanted:
+            previous = grants.get((uid, pid))
+            if previous is None or until > expiry_cutoff(previous):
+                grants[uid, pid] = end
+    return grants
+
+
+def active_grants(conn: sqlite3.Connection, now: float) -> dict[tuple[int, str], str]:
+    conn.execute('DELETE FROM timed_grants WHERE cutoff IS NOT NULL AND cutoff <= ?', (now,))
+    return {(r['user_id'], r['part']): r['expiry'] for r in conn.execute(
+        'SELECT user_id, part, expiry FROM timed_grants'
+    )}
+
+
+def write_grants(conn: sqlite3.Connection, grants: dict[tuple[int, str], str]) -> None:
+    conn.execute('DELETE FROM timed_grants')
+    conn.executemany(
+        'INSERT INTO timed_grants(user_id, part, expiry, cutoff) VALUES (?, ?, ?, ?)',
+        [(uid, pid, end, expiry_cutoff(end) if end else None) for (uid, pid), end in grants.items()],
+    )
+
+
+def encode_grants(grants: dict[tuple[int, str], str]) -> str:
+    groups: dict[tuple[int, str], list[str]] = {}
+    for (uid, pid), end in sorted(grants.items()):
+        groups.setdefault((uid, end), []).append(pid)
+    parts = []
+    for (uid, end), pids in sorted(groups.items()):
+        names = 'all' if len(pids) == len(PART_IDS) else ','.join(p for p in PART_IDS if p in pids)
+        if not end and names == 'all':
+            parts.append(str(uid))
+        else:
+            parts.append(f'{uid}:{names}' + (f':{end}' if end else ''))
+    # علامة تعني إن مفيش أي صلاحيات مدفوعة؛ تتلصق بدل القيمة القديمة.
+    return '|'.join(parts) or '-'
+
+
+def has_part_grant(user_id: int, part_id: str) -> bool:
+    with db() as conn:
+        return conn.execute(
+            'SELECT 1 FROM timed_grants WHERE user_id=? AND part=? AND (cutoff IS NULL OR cutoff>?)',
+            (user_id, part_id, now_utc().timestamp()),
+        ).fetchone() is not None
+
+
+def duration_expiry(raw: str, now: datetime) -> str:
+    local = now.astimezone(CAIRO).date()
+    if raw in {'دقيقة', 'دقيقه', 'ساعة', 'ساعه'}:
+        delta = timedelta(minutes=1) if raw in {'دقيقة', 'دقيقه'} else timedelta(hours=1)
+        return (now + delta).strftime('%Y-%m-%dT%H:%M:%SZ')
+    if raw in {'شهر', 'سنة', 'سنه', 'عام'}:
+        months = 1 if raw == 'شهر' else 12
+        year, month0 = divmod(local.year * 12 + local.month - 1 + months, 12)
+        month = month0 + 1
+        return date(year, month, min(local.day, monthrange(year, month)[1])).isoformat()
+    if raw in {'أسبوع', 'اسبوع'}:
+        days = 7
+    elif raw == 'يوم':
+        days = 1
+    elif 1 <= len(raw) <= 5 and raw.isdecimal():
+        days = int(raw)
+        if days <= 0:
+            raise ValueError('invalid duration')
+    else:
+        raise ValueError('invalid duration')
+    return (local + timedelta(days=days)).isoformat()
+
+
+async def send_access_snapshot(message: Any, summary: str, snapshot: str) -> None:
+    await message.reply_text(
+        summary + '\nانسخ القيمة كلها مكان FULL_ACCESS_IDS في GitHub Actions → Secrets. '
+        'بعد الحفظ شغّل Run workflow عشان التغيير يفضل بعد إعادة التشغيل. '
+        'متبعتش القيمة في جروب أو تكتبها في ملفات الريبو.'
+    )
+    if len(snapshot) <= 3950:
+        await message.reply_text(f'<pre>{snapshot}</pre>', parse_mode='HTML')
+    else:
+        await message.reply_document(InputFile(snapshot.encode('ascii'), filename='FULL_ACCESS_IDS.txt'))
+
+
+def is_owner(user: Any) -> bool:
+    """المطور بس: حساب التيليجرام اللي اسم المستخدم بتاعه = DEVELOPER_USERNAME."""
+    username = ((getattr(user, "username", "") or "")).strip().lstrip("@").lower()
+    return bool(username) and username == DEVELOPER_USERNAME.strip().lstrip("@").lower()
+
+# ---------------------------------------------------------------------------
+# المحتوى المجاني: المجالات
+# ---------------------------------------------------------------------------
+
+FIELDS: dict[str, dict[str, str]] = {
+    "design": {
+        "emoji": "🎨",
+        "title": "تصميم",
+        "what": (
+            "• بوستات وصور لصفحات السوشيال ميديا، وده أكتر طلب في مصر.\n"
+            "• لوجو بسيط وهوية مبدئية لمشروع صغير.\n"
+            "• بانرات، كروت، منشورات إعلانية.\n"
+            "• عروض PowerPoint للشركات والطلبة.\n"
+            "الشغل مش «أرسم حلو». الشغل إنك تفهم المطلوب، تسأل صح، وتسلم ملف "
+            "بالمقاس الصح وفي الميعاد."
+        ),
+        "need": (
+            "• موبايل وإنترنت. مش محتاج لابتوب في الأول.\n"
+            "• كانفا (Canva) مجاني وكفاية جدًا للبداية. فيجما (Figma) مجانية على المتصفح لو عايز تطور.\n"
+            "• فولدر على جوجل درايف فيه ٣ أعمال جاهزة تعرضها.\n"
+            "• تعرف مقاسات البوستات: مربع ١:١، ستوري ٩:١٦.\n"
+            "• مش محتاج شهادة ولا كورس بفلوس."
+        ),
+        "where": (
+            "• خمسات: خدمة تصميم بوستات أو لوجو، والمنصة كلها خدمات صغيرة بأسعار واضحة.\n"
+            "• كولايد لانسر: منصة مصرية، أسعار بالساعة بالجنيه، والتسجيل مجاني.\n"
+            "• الحريفة: منصة مصرية للعمل الحر، بتوصل المستقلين بشركات، وفيها دفع آمن.\n"
+            "• Fiverr: بالإنجليزي، طلب عالمي، والمنافسة أعلى.\n"
+            "• جروبات فيسبوك للمصممين ولأصحاب المشاريع الصغيرة: أسرع طريق لأول عميل محلي.\n"
+            "• Upwork: شغل عالمي وأسعار أعلى، بس المنافسة شديدة ومحتاج بروفايل قوي، والتقديم على المشاريع بيستهلك Connects."
+        ),
+        "first": (
+            "١. اختار نوع واحد بس: بوستات سوشيال ميديا مثلًا.\n"
+            "٢. اعمل ٣ تصاميم لبراند مصري حقيقي من غير ما تاخد منهم شغل. انت بتعمل نموذج.\n"
+            "٣. اعمل «قبل وبعد»: صورة قديمة من صفحتهم، وتصميمك انت.\n"
+            "٤. اكتب خدمتك بجملة واحدة: «بصمم ٥ بوستات لصفحتك في ٢٤ ساعة».\n"
+            "٥. أول ٣ عملاء بسعر أقل من السوق، عشان تجيب تقييم مكتوب. بعد كده ارفع.\n"
+            "٦. سلّم الملفات منظمة (PNG والملف المفتوح)، ورد في نفس اليوم."
+        ),
+    },
+    "writing": {
+        "emoji": "✍️",
+        "title": "كتابة ومحتوى",
+        "what": (
+            "• كتابة بوستات لصفحات السوشيال ميديا.\n"
+            "• وصف منتجات لمتاجر أونلاين.\n"
+            "• مقالات بسيطة للمدونات والمواقع.\n"
+            "• سكريبتات ريلز وفيديوهات قصيرة.\n"
+            "المهارة مش «عربي حلو». المهارة إنك تكتب حاجة تخلي القارئ يعمل حاجة: "
+            "يشتري، يسأل، يشارك."
+        ),
+        "need": (
+            "• موبايل وجوجل دوكس (مجاني).\n"
+            "• عربي سليم: إملاء ونحو. الغلطة الصغيرة بتضيّع الشغلانة.\n"
+            "• ٣ نماذج: بوست، وصف منتج، مقال قصير.\n"
+            "• تعرف تفرق بين الكلام اللي بيتكتب للعميل والكلام اللي بيتكتب لجمهوره."
+        ),
+        "where": (
+            "• خمسات: مقالات، وصف منتجات، بوستات.\n"
+            "• مستقل: مشاريع أكبر، بس لازم تبعت طلب انضمام وتستنى موافقة.\n"
+            "• Fiverr: كتابة بالإنجليزي، وأسعار أعلى.\n"
+            "• كولايد لانسر وجروبات فيسبوك: شغل محلي من أصحاب مشاريع صغيرة.\n"
+            "• Upwork: شغل عالمي وأسعار أعلى، بس المنافسة شديدة ومحتاج بروفايل قوي، والتقديم على المشاريع بيستهلك Connects."
+        ),
+        "first": (
+            "١. اختار نوع واحد: بوستات سوشيال ميديا مثلًا.\n"
+            "٢. اختار ٣ براندات مصرية حقيقية، واكتب لكل واحد ٣ بوستات كأنك شغال معاهم.\n"
+            "٣. جمّعهم في ملف واحد وسمّيه باسمك.\n"
+            "٤. ابدأ بخدمة صغيرة: «٥ بوستات + خطة أسبوع».\n"
+            "٥. في أول رسالة لأي عميل، اكتب فكرة واحدة جاهزة عن محتواه، مش كلام عام. ده اللي بيفرق."
+        ),
+    },
+    "editing": {
+        "emoji": "🎬",
+        "title": "مونتاج",
+        "what": (
+            "• قص وتنسيق ريلز وتيك توك، وده أكتر طلب دلوقتي.\n"
+            "• مونتاج فيديوهات يوتيوب طويلة.\n"
+            "• سبتايتل (كلام على الشاشة) ومؤثرات بسيطة.\n"
+            "• مونتاج إعلانات قصيرة للمتاجر.\n"
+            "الشغل ٩٠٪ تنظيم: ترتيب المقاطع، الصوت، السبتايتل، والمقاس الصح لكل منصة."
+        ),
+        "need": (
+            "• موبايل وبرنامج CapCut المجاني. كفاية تمامًا لأول ٦ شهور.\n"
+            "• سماعة أذن عادية.\n"
+            "• ٣ فيديوهات جاهزة تعرضها، ٣٠ ثانية كفاية.\n"
+            "• جهاز أقوى بعدين، لما الشغل يبقى فيه فلوس."
+        ),
+        "where": (
+            "• خمسات: مونتاج ريلز وفيديوهات قصيرة.\n"
+            "• Fiverr: مونتاج بالإنجليزي، وسوق كبير.\n"
+            "• كولايد لانسر والحريفة: شغل مصري.\n"
+            "• جروبات يوتيوبرز وصنّاع محتوى مصريين على فيسبوك: أكتر مكان بيتطلب فيه مونتاج بسرعة.\n"
+            "• Upwork: شغل عالمي وأسعار أعلى، بس المنافسة شديدة ومحتاج بروفايل قوي، والتقديم على المشاريع بيستهلك Connects."
+        ),
+        "first": (
+            "١. اعمل ٣ ريلز من محتوى مسموح: فيديوهات مجانية، أو حاجة صاحبك صوّرها.\n"
+            "٢. اهتم بأول ٣ ثواني. أقوى لحظة تحطها في الأول.\n"
+            "٣. حط سبتايتل، لأنه بيزوّد نسبة المشاهدة.\n"
+            "٤. اعمل فيديو «قبل وبعد» للمونتاج.\n"
+            "٥. سعّر بالمقطع مش بالساعة في الأول: «ريلز ٣٠ ثانية = كذا»."
+        ),
+    },
+    "translation": {
+        "emoji": "🌐",
+        "title": "ترجمة",
+        "what": (
+            "• ترجمة مقالات ووصف منتجات (إنجليزي وعربي في الاتجاهين).\n"
+            "• ترجمة سبتايتل للفيديوهات في ملف SRT.\n"
+            "• مراجعة ترجمة آلية وتظبيطها.\n"
+            "• ترجمة محتوى تسويقي، ودي أصعب وأغلى من الترجمة الحرفية.\n"
+            "الترجمة الحرفية بقت شغل مكن. اللي بيتدفع فيه: مراجعة بشرية، وتخصص "
+            "(طبي، قانوني، تسويقي)، وسرعة تسليم."
+        ),
+        "need": (
+            "• إنجليزي كويس، مستوى متوسط عالي على الأقل، وعربي سليم.\n"
+            "• جوجل دوكس وبرنامج سبتايتل بسيط.\n"
+            "• عينة ترجمة: نص ٣٠٠ كلمة، الأصل والترجمة جنب بعض.\n"
+            "• قاموس ومصطلحات للمجال اللي هتشتغل فيه."
+        ),
+        "where": (
+            "• خمسات: ترجمة مقالات وسبتايتل.\n"
+            "• Fiverr: عربي وإنجليزي، وطلب من بره.\n"
+            "• مستقل: مشاريع ترجمة أكبر.\n"
+            "• جروبات الترجمة على فيسبوك: شغل فوري، بس راجع العميل كويس قبل ما تسلّم.\n"
+            "• Upwork: شغل عالمي وأسعار أعلى، بس المنافسة شديدة ومحتاج بروفايل قوي، والتقديم على المشاريع بيستهلك Connects."
+        ),
+        "first": (
+            "١. حدد اتجاه واحد: من الإنجليزي للعربي مثلًا.\n"
+            "٢. ترجم نص قصير، واعمل ملف فيه الأصل والترجمة.\n"
+            "٣. اختار تخصص واحد: تسويق، طب، أفلام.\n"
+            "٤. ابدأ بسبتايتل، لأنه أسهل مدخل وأسرع تقييم.\n"
+            "٥. متسلّمش ترجمة مكن من غير مراجعة. ده اللي بيحرق السمعة."
+        ),
+    },
+    "social": {
+        "emoji": "📱",
+        "title": "سوشيال ميديا",
+        "what": (
+            "• تجهيز خطة محتوى أسبوعية أو شهرية لصفحة.\n"
+            "• كتابة البوستات وتنسيقها مع مصمم.\n"
+            "• جدولة النشر والرد على التعليقات والرسائل.\n"
+            "• تقرير بسيط كل شهر: إيه اللي اشتغل وإيه اللي لأ.\n"
+            "مش «بوستات وخلاص». الشغل التزام يومي ورد على الناس."
+        ),
+        "need": (
+            "• موبايل وكانفا وجوجل شيتس.\n"
+            "• فهم أساسيات فيسبوك وإنستجرام وتيك توك، والفرق بينهم في نوع المحتوى.\n"
+            "• عينة: خطة محتوى أسبوع لصفحة حقيقية.\n"
+            "• التزام: لو وعدت بـ ٥ بوستات في الأسبوع، لازم تسلمهم."
+        ),
+        "where": (
+            "• كولايد لانسر والحريفة: مشاريع مصرية.\n"
+            "• جروبات أصحاب المشاريع الصغيرة على فيسبوك: أكتر مكان بيدور على حد يدير صفحته.\n"
+            "• خمسات: باقة إدارة صفحة شهرية.\n"
+            "• Fiverr: إدارة صفحات بالإنجليزي.\n"
+            "• Upwork: شغل عالمي وأسعار أعلى، بس المنافسة شديدة ومحتاج بروفايل قوي، والتقديم على المشاريع بيستهلك Connects."
+        ),
+        "first": (
+            "١. اعمل خطة محتوى أسبوع لصفحة مشروع صغير حقيقي، وابعتها له مجانًا مرة واحدة.\n"
+            "٢. في الخطة: ٥ أفكار، ولكل فكرة نوع البوست والهدف منه.\n"
+            "٣. ابدأ بصفحة واحدة. متاخدش ٣ في نفس الوقت.\n"
+            "٤. اتفق على عدد البوستات وعدد المراجعات قبل ما تبدأ.\n"
+            "٥. متوعدش بأرقام. متقولش «هجيبلك ألف متابع». قول «هعمل كذا بوست بكذا شكل»."
+        ),
+    },
+}
+
+MONEY_TEXT = (
+    "💸 الفلوس في مصر\n\n"
+    "قبل ما تشتغل، جهّز طريق للقبض. أكتر حاجة بتكسّر المبتدئ إنه يشتغل "
+    "ويطلع مش عارف يستلم.\n\n"
+    "• Fiverr: بيدفع عن طريق Payoneer، أو تحويل بنكي عن طريق Payoneer، أو PayPal. "
+    "المنصة بتاخد ٢٠٪، وفلوس الأوردر بتتقفل ١٤ يوم قبل ما تبقى قابلة للسحب. "
+    "ولازم تكون ١٨ سنة على الأقل.\n"
+    "• Upwork: لازم تدخل بياناتك الضريبية الأول، بعدين تضيف طريقة سحب. فيه "
+    "Direct to Local Bank بـ ٠.٩٩ دولار للتحويلة، وفيه Payoneer وPayPal، وفيه "
+    "Direct to Wallet ومصر واحدة من الدول المدعومة فيها. فلوس المشروع بتتحرر "
+    "٥ أيام بعد ما العميل يوافق.\n"
+    "• خمسات: بيدفع على PayPal أو تحويل بنكي. العمولة ١ دولار لكل ٥ دولار، "
+    "وبتتخصم منك انت مش من العميل. الأرباح بتتقفل ١٤ يوم عمل. ومحتاج توثيق هوية "
+    "واختبار أساسيات قبل ما تضيف خدمتك.\n"
+    "• PayPal في مصر: ينفع تستقبل وتحوّل على حسابك البنكي. التحويل المحلي ممكن "
+    "ياخد لحد ٧ أيام عمل.\n"
+    "• Payoneer: شغال في مصر للاستلام من المنصات العالمية، وبتسحب منه على حسابك "
+    "البنكي حسب المتاح في حسابك، والرسوم والمدة بتظهرلك قبل ما تأكد التحويل.\n"
+    "• العميل المصري: إنستاباي أو فودافون كاش أو تحويل بنكي. دي أسرع وأرخص "
+    "طريقة للشغل المحلي، ومحتاجهاش حساب دولاري.\n\n"
+    "⚠️ خد بالك:\n"
+    "• مفيش دخل مضمون. أول قبض ممكن يتأخر شهور، وده طبيعي مش فشل.\n"
+    "• أي حد يقولك «ادفع الأول عشان تشتغل» أو «اشترك بكذا عشان نوصلك بعملاء» "
+    "غالبًا بياخد فلوسك.\n"
+    "• لو الدخل كبر، اسأل محاسب عن الضريبة."
+)
+
+
+def field_text(field_id: str) -> str:
+    item = FIELDS[field_id]
+    return (
+        f"{item['emoji']} {item['title']}\n\n"
+        f"🔍 الشغل ده إيه بالظبط\n{item['what']}\n\n"
+        f"🧰 محتاج إيه عشان تبدأ\n{item['need']}\n\n"
+        f"📍 فين تلاقي الشغل\n{item['where']}\n\n"
+        f"🚀 أول خطوات\n{item['first']}"
+    )
+
+# ---------------------------------------------------------------------------
+# المحتوى المدفوع
+# ---------------------------------------------------------------------------
+
+PAID_INTRO_TEXT = (
+    "🔒 الجزء المدفوع\n\n"
+    "فيه حاجتين:\n"
+    "• خطة الوصول لأول شغلانة مدفوعة: ١٠ خطوات بالترتيب، من غير لف ودوران.\n"
+    "• قوالب الرسائل: أول رسالة لعميل، الرد عليه، والرد لما يقولك السعر غالي.\n\n"
+    "الجزء ده بيتفتح من المطور."
+)
+
+ROADMAP_TEXT = (
+    "🗺 خطة الوصول لأول شغلانة مدفوعة\n\n"
+    "الخطة دي ماشية على أي مجال. اقراها مرة كاملة، وبعدين اشتغل عليها خطوة خطوة.\n\n"
+    "١) اختار مهارة واحدة بس.\n"
+    "مهارة واحدة لمدة ٣ شهور. لو بتتعلم تصميم ومونتاج وكتابة في نفس الوقت، "
+    "مش هتوصل لحاجة تبيعها. اختار واحدة، والباقي بعدين.\n\n"
+    "٢) اكتب خدمتك في جملة واحدة.\n"
+    "«بصمم ٥ بوستات لصفحة مطعم في ٢٤ ساعة». مش «بعمل تصاميم». "
+    "الجملة دي هي اللي هتحطها في كل مكان: في البروفايل، في الرسالة، في العرض.\n\n"
+    "٣) اعمل ٣ نماذج من غير عميل.\n"
+    "اختار ٣ براندات مصرية حقيقية، واعمل لهم شغل كأنك شغال معاهم. "
+    "ده اسمه معرض أعمال، ومفيش حد بيسألك اشتغلت معاهم ولا لأ.\n\n"
+    "٤) اعمل «قبل وبعد».\n"
+    "الصورة القديمة من صفحتهم، وشغلك انت جنبها. ده أقوى إثبات إنك بتفرق. "
+    "حطه في أول صورة في المعرض.\n\n"
+    "٥) جهّز البروفايل كأنه إعلان.\n"
+    "صورة واضحة، نبذة ٣ سطور: مين انت، بتعمل إيه، وبتسلم امتى. "
+    "وحط الأعمال والخدمة والأسعار. البروفايل الفاضي بيخلي العميل يعدي عليك.\n\n"
+    "٦) سعّر أول شغلانة أقل من السوق، بس متشتغلش ببلاش.\n"
+    "الشغل المجاني بيجيب عميل مش بيدفع. أول ٣ عملاء بسعر أقل، عشان تجيب تقييم مكتوب. "
+    "بعد ٣ تقييمات، ارفع ٢٠٪.\n\n"
+    "٧) ابعت عروض كل يوم، مش لما تحس إنك جاهز.\n"
+    "٥ عروض في اليوم على خمسات أو كولايد لانسر أو جروبات فيسبوك. "
+    "العرض من ٣ سطور: مين انت، هتعمل إيه بالظبط، وتسلم امتى. "
+    "ومتبعتش نفس الرسالة منسوخة للكل، اكتب سطر واحد عن شغل العميل نفسه.\n\n"
+    "٨) أول أوردر: اتفاق مكتوب قبل ما تبدأ.\n"
+    "اكتب في المحادثة: الخدمة، عدد المراجعات، الميعاد، والسعر. "
+    "ده بيحميك من «ده مش اللي طلبته». وخد عربون في المشاريع الكبيرة.\n\n"
+    "٩) سلّم قبل الميعاد، وبرد منظم.\n"
+    "ملفات باسم واضح، وفولدر واحد، ورسالة تسليم فيها: إيه اللي عملته، "
+    "وإيه اللي محتاجه من العميل لو فيه تعديل. التسليم المحترم هو اللي بيجيب الشغل اللي بعده.\n\n"
+    "١٠) اطلب تقييم، وكرر.\n"
+    "بعد التسليم بقول: «لو الشغل عجبك، تقييم مكتوب هيفرق معايا جدًا». "
+    "واطلب إذن تعرض الشغل في معرضك. بعد كده نفس الخدمة لعميل تاني، بنفس الطريقة.\n\n"
+    "📅 نظّم وقتك\n"
+    "ساعتين في اليوم: ساعة تعلم وتنفيذ، وساعة عروض ورد على الرسايل. "
+    "لو مشيت على ده ٣٠ يوم، هتبقى قدّمت حوالي ١٥٠ عرض، وده رقم بيجيب نتيجة.\n\n"
+    "✅ علامات إنك ماشي صح\n"
+    "• بقى عندك ٣ أعمال تعرضها.\n"
+    "• بتبعت عروض كل يوم من غير ما تفكر كتير.\n"
+    "• بقيت بتفهم طلب العميل من أول رسالة.\n"
+    "• أول حد رد عليك وسأل عن السعر.\n\n"
+    "⚠️ أخطاء بتقتل البداية\n"
+    "• بتتعلم ٥ مهارات ومفيش واحدة جاهزة.\n"
+    "• مستني «اللحظة المناسبة» عشان تبعت أول عرض.\n"
+    "• بتشتغل ببلاش كتير بحجة إنك بتجمع خبرة.\n"
+    "• بتوعد بأرقام مش في إيدك، زي عدد متابعين أو مبيعات.\n"
+    "• بتختفي لما يحصل تعديل. الرد السريع نص الشغل."
+)
+
+TEMPLATES_TEXT = (
+    "🧩 قوالب الرسائل\n\n"
+    "انسخ القالب وعدّل اللي بين الأقواس. متبعتش قالب من غير تعديل، "
+    "لأن العميل بيحس إنه رسالة جماعية.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "1️⃣ عرض على منصة (خمسات أو مستقل)\n\n"
+    "السلام عليكم [اسم العميل]،\n"
+    "قريت طلبك عن [الخدمة المطلوبة]. أنا [اسمك]، بشتغل في [التخصص] "
+    "وبعمل [نوع الشغل] بشكل أساسي.\n"
+    "اللي أقدر أعمله لحضرتك: [الخدمة] في [المدة]، ومعاها [حاجة إضافية صغيرة].\n"
+    "شغلي اللي قبل كده هنا: [لينك المعرض].\n"
+    "لو تحب، أبدأ النهارده وأبعتلك أول نسخة بكره.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "2️⃣ أول رسالة لعميل مباشر (فيسبوك أو واتساب)\n\n"
+    "أهلًا [اسم العميل]، أنا [اسمك].\n"
+    "شفت صفحة [اسم المشروع] ولاحظت إن [ملاحظة حقيقية واحدة عن شغلهم].\n"
+    "أنا بشتغل [التخصص]، وعملت [نموذج] لصفحة شبه صفحتك، وده اللينك: [لينك].\n"
+    "لو حابب، أعملك [خدمة صغيرة محددة] تجربة، وتشوف الشغل قبل ما تدفع حاجة.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "3️⃣ نسخة إنجليزي قصيرة (Fiverr أو Upwork)\n\n"
+    "Hi [name], I read your project about [task]. I'm [name], a [role] "
+    "focused on [specialty].\n"
+    "I can deliver [specific deliverable] in [timeframe], and I'll send a first "
+    "draft so you can check the direction early.\n"
+    "Recent work: [link].\n"
+    "Happy to start today if the scope works for you.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "4️⃣ الرد على عميل بيسأل أو بيطلب أعمالك\n\n"
+    "أهلًا [الاسم]، شكرًا على ردك.\n"
+    "شغلي هنا: [لينك]. ودي حاجة قريبة من اللي طلبته: [لينك مباشر].\n"
+    "عشان أقولك سعر وميعاد دقيقين، محتاج أعرف ٣ حاجات:\n"
+    "• المطلوب بالظبط إيه؟\n"
+    "• في ميعاد محدد؟\n"
+    "• في ملفات أو صور جاهزة أشتغل عليها؟\n"
+    "لما تقولي، هبعتلك السعر والميعاد في نفس اليوم.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "5️⃣ الرد على «هنشوف ونرد عليك»\n\n"
+    "تمام، خد وقتك.\n"
+    "لو تحب أجهزلك نسخة تجريبية صغيرة عشان تشوف الشغل نفسه، قولي وأنا أبعتها. "
+    "ولو الميزانية مش مناسبة، قولي الرقم اللي في إيدك وأنا أقولك أقدر أعمل إيه فيه.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "6️⃣ لما يقولك «السعر غالي»\n\n"
+    "أفهمك. خلينا نفصل الحاجة عن السعر:\n"
+    "[الخدمة] بتشمل [عدد العناصر] و[عدد المراجعات]، والتسليم في [المدة].\n"
+    "لو الميزانية أقل، أقدر أعمل نسخة أصغر: [بديل أرخص] بـ [سعر أقل]. "
+    "وكده تاخد نفس الجودة بحجم أقل.\n"
+    "تحب نمشي في أنهي واحدة؟\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "7️⃣ لما يقولك «في حد أرخص»\n\n"
+    "ممكن يكون أرخص فعلًا، ومفيش مشكلة.\n"
+    "أنا بسأل على حاجة واحدة: مين هيعمل التعديلات لو مطلعش زي ما انت متوقع؟\n"
+    "أنا بسلّم [الخدمة] مع [عدد] مراجعات، وبعد التسليم بفضل موجود لو فيه حاجة ناقصة.\n"
+    "لو ده يفرق معاك، أنا جاهز أبدأ.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "8️⃣ لما يقولك «الميزانية قليلة»\n\n"
+    "تمام، شكرًا إنك قلتلي.\n"
+    "أقل حاجة أقدر أقدمها بجودة مقبولة هي [الحد الأدنى] بـ [سعر].\n"
+    "لو ده كمان عالي، أقدر أعملك [حاجة أصغر جدًا] بـ [سعر رمزي] عشان تجرب الشغل.\n"
+    "وانت حر تختار.\n\n"
+    "━━━━━━━━━━━━━━\n"
+    "📌 قواعد قبل ما تبعت أي رسالة\n"
+    "• اكتب اسم العميل ومشروعه. الرسالة العامة بتتقفل.\n"
+    "• متوعدش بحاجة مش في إيدك.\n"
+    "• حدد عدد المراجعات من الأول.\n"
+    "• السعر والميعاد في نفس الرسالة، عشان متفضلش تلف في محادثة طويلة.\n"
+    "• خد عربون في أي مشروع كبير، ومتسلّمش الملفات النهائية قبل باقي الفلوس."
+)
+
+PART_TEXTS = {
+    "roadmap": ROADMAP_TEXT,
+    "templates": TEMPLATES_TEXT,
+}
+
+# ---------------------------------------------------------------------------
+# القوائم والأزرار
+# ---------------------------------------------------------------------------
+
+
+def main_menu() -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    ids = list(FIELDS.keys())
+    for start in range(0, len(ids), 2):
+        row = [
+            InlineKeyboardButton(
+                f"{FIELDS[f]['emoji']} {FIELDS[f]['title']}", callback_data=f"field:{f}"
+            )
+            for f in ids[start : start + 2]
+        ]
+        rows.append(row)
+    rows.append([InlineKeyboardButton("💸 الفلوس في مصر", callback_data="money")])
+    rows.append([InlineKeyboardButton("🔒 الجزء المدفوع", callback_data="paid")])
+    rows.append([InlineKeyboardButton("👨‍💻 المطور", url=developer_url())])
+    return InlineKeyboardMarkup(rows)
+
+
+def home_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🏠 القائمة", callback_data="home")],
+            [InlineKeyboardButton("👨‍💻 المطور", url=developer_url())],
+        ]
+    )
+
+
+def field_menu(field_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔒 خطة الوصول لأول شغلانة", callback_data="part:roadmap")],
+            [InlineKeyboardButton("🧩 قوالب الرسائل", callback_data="part:templates")],
+            [InlineKeyboardButton("💸 الفلوس في مصر", callback_data="money")],
+            [
+                InlineKeyboardButton("🏠 القائمة", callback_data="home"),
+                InlineKeyboardButton("👨‍💻 المطور", url=developer_url()),
+            ],
+        ]
+    )
+
+
+def paid_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🗺 خطة الوصول لأول شغلانة", callback_data="part:roadmap")],
+            [InlineKeyboardButton("🧩 قوالب الرسائل", callback_data="part:templates")],
+            [
+                InlineKeyboardButton("🏠 القائمة", callback_data="home"),
+                InlineKeyboardButton("👨‍💻 المطور", url=developer_url()),
+            ],
+        ]
+    )
+
+
+async def send_part(message: Any, user_id: int, part_id: str) -> None:
+    if part_id not in PART_TEXTS:
+        await message.reply_text(FIELDS_TEXT, reply_markup=main_menu())
+        return
+    if not has_part_grant(user_id, part_id):
+        await message.reply_text(LOCKED_TEXT, reply_markup=developer_menu())
+        return
+    await reply_chunks(message, PART_TEXTS[part_id], reply_markup=home_menu())
+
+
+# ---------------------------------------------------------------------------
+# الأوامر
+# ---------------------------------------------------------------------------
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    ensure_user(user.id, user.username or "", user.first_name or "")
+    await update.effective_message.reply_text(WELCOME, reply_markup=main_menu())
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(HELP_TEXT, reply_markup=main_menu())
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await update.effective_message.reply_text(
+        "تحت أمرك. اختار من القائمة 👇", reply_markup=main_menu()
+    )
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    ensure_user(user.id, user.username or "", user.first_name or "")
+    await update.effective_message.reply_text(
+        f"🆔 رقمك في تيليجرام: {user.id}\n\n"
+        "ابعت الرقم ده للمطور لو محتاج تفتح الجزء المدفوع."
+    )
+
+
+def private_admin(update: Update) -> bool:
+    return is_owner(update.effective_user) and update.effective_chat.type == 'private'
+
+
+async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not private_admin(update):
+        await update.effective_message.reply_text(NOT_OWNER_TEXT)
+        return
+    args = context.args or []
+    uid = parse_user_id(args[0]) if args else None
+    clock = now_utc()
+    if len(args) == 1:
+        # /open رقم لوحده: كل الأجزاء من غير تاريخ انتهاء.
+        wanted, end = PART_IDS, ''
+    elif len(args) >= 3:
+        wanted = part_ids(' '.join(args[1:-1]), aliases=True)
+        try:
+            end = duration_expiry(args[-1], clock)
+        except (ValueError, OverflowError):
+            wanted, end = (), ''
+    else:
+        wanted, end = (), ''
+    if uid is None or not wanted:
+        await update.effective_message.reply_text(OPEN_USAGE)
+        return
+    with db() as conn:
+        grants = active_grants(conn, clock.timestamp())
+        changes = False
+        for pid in wanted:
+            old = grants.get((uid, pid))
+            # فتح مدة جديدة ما يقصّرش مدة الشخص لو عنده وصول أطول بالفعل.
+            if old is None or expiry_cutoff(end) > expiry_cutoff(old):
+                grants[uid, pid] = end
+                changes = True
+        snapshot = encode_grants(grants)
+        too_big = len(snapshot) > 48 * 1024
+        if not too_big:
+            write_grants(conn, grants)
+    if too_big:
+        await update.effective_message.reply_text('القيمة بقت أكبر من حد GitHub Secrets. مفيش فتح جديد اتسجل.')
+        return
+    names = 'الكل' if wanted == PART_IDS else '، '.join(part_title(p) for p in wanted)
+    summary = f'✅ اتفتح لـ {uid}: {names}.' if changes else f'{names} مفتوح بالفعل لـ {uid} لنفس المدة أو أطول.'
+    await send_access_snapshot(update.effective_message, summary, snapshot)
+
+
+async def cmd_open_compact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # بيقبل /open123 بدل /open 123، عشان دي كمان طريقة كتابة شائعة.
+    context.args = (update.effective_message.text or '')[len('/open'):].split()
+    await cmd_open(update, context)
+
+
+async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not private_admin(update):
+        await update.effective_message.reply_text(NOT_OWNER_TEXT)
+        return
+    args = context.args or []
+    uid = parse_user_id(args[0]) if args else None
+    wanted = part_ids(' '.join(args[1:]), aliases=True) if len(args) > 1 else PART_IDS
+    if uid is None or not wanted:
+        await update.effective_message.reply_text(CLOSE_USAGE)
+        return
+    with db() as conn:
+        old = active_grants(conn, now_utc().timestamp())
+        grants = {(n, p): end for (n, p), end in old.items() if n != uid or p not in wanted}
+        snapshot = encode_grants(grants)
+        too_big = len(snapshot) > 48 * 1024
+        if not too_big:
+            write_grants(conn, grants)
+    if too_big:
+        await update.effective_message.reply_text('القيمة بقت أكبر من حد GitHub Secrets. مفيش قفل جديد اتسجل.')
+        return
+    names = 'كل الأجزاء' if wanted == PART_IDS else '، '.join(part_title(p) for p in wanted)
+    summary = (
+        f'🔒 اتقفل لـ {uid}: {names}.' if len(grants) < len(old)
+        else f'مفيش فتح لـ {uid} في {names}.'
+    )
+    await send_access_snapshot(update.effective_message, summary, snapshot)
+
+
+async def cmd_opened(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not private_admin(update):
+        await update.effective_message.reply_text(NOT_OWNER_TEXT)
+        return
+    args = context.args or []
+    uid = parse_user_id(args[0]) if len(args) == 1 else None
+    if args and uid is None:
+        await update.effective_message.reply_text('مثال: /opened 123456789')
+        return
+    with db() as conn:
+        grants = active_grants(conn, now_utc().timestamp())
+    if uid is not None:
+        grants = {k: v for k, v in grants.items() if k[0] == uid}
+    if not grants:
+        await update.effective_message.reply_text('مفيش أجزاء مفتوحة دلوقتي.')
+        return
+    lines = ['الأجزاء المفتوحة:']
+    for (n, pid), end in sorted(grants.items()):
+        cutoff = end or 'من غير انتهاء'
+        if end.endswith('Z'):
+            cutoff = datetime.fromtimestamp(expiry_cutoff(end), CAIRO).strftime('%Y-%m-%d %H:%M:%S بتوقيت مصر')
+        lines.append(f'• {n}: {part_title(pid)}، {cutoff}')
+    await reply_chunks(update.effective_message, '\n'.join(lines))
+
+
+# ---------------------------------------------------------------------------
+# التعامل مع الأزرار والنصوص
+# ---------------------------------------------------------------------------
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = update.effective_user
+    ensure_user(user.id, user.username or "", user.first_name or "")
+    message = query.message
+    data = query.data or ""
+
+    if data == "money":
+        await reply_chunks(message, MONEY_TEXT, reply_markup=home_menu())
+        return
+    if data == "paid":
+        await message.reply_text(PAID_INTRO_TEXT, reply_markup=paid_menu())
+        return
+    if data.startswith("field:"):
+        field_id = data.split(":", 1)[1]
+        if field_id in FIELDS:
+            await reply_chunks(
+                message, field_text(field_id), reply_markup=field_menu(field_id)
+            )
+            return
+    if data.startswith("part:"):
+        await send_part(message, user.id, data.split(":", 1)[1])
+        return
+    # أي زرار قديم أو مش معروف بيرجّع للقائمة.
+    await message.reply_text(FIELDS_TEXT, reply_markup=main_menu())
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    ensure_user(user.id, user.username or "", user.first_name or "")
+    await update.effective_message.reply_text(
+        "اختار من القائمة 👇", reply_markup=main_menu()
+    )
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.exception("خطأ غير متوقع", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                "حصلت مشكلة مؤقتة. جرّب تاني، ولو كررت ابعت /start."
+            )
+        except Exception:  # noqa: BLE001 - ما نوقعش البوت عشان رسالة فشلت
+            log.exception("فشل إرسال رسالة الخطأ")
+
+
+# ---------------------------------------------------------------------------
+# التشغيل
+# ---------------------------------------------------------------------------
+
+
+def get_token() -> str:
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if not token:
+        print(
+            "مفيش توكن!\n"
+            f"لازم تحدد المتغير {TOKEN_ENV} قبل التشغيل، مثال:\n"
+            f'  export {TOKEN_ENV}="123456:ABC-DEF..."\n'
+            f"على ويندوز:  set {TOKEN_ENV}=123456:ABC-DEF...\n"
+            "التوكن بتجيبه من @BotFather على تيليجرام.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    return token
+
+
+def build_app(token: str) -> Application:
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("open", cmd_open))
+    app.add_handler(CommandHandler("close", cmd_close))
+    app.add_handler(CommandHandler("opened", cmd_opened))
+    app.add_handler(MessageHandler(filters.Regex(r"^/open\d+(?:\s|$)"), cmd_open_compact))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(on_error)
+    return app
+
+
+def main() -> None:
+    token = get_token()
+    init_db()
+    app = build_app(token)
+
+    webhook_base = (
+        os.environ.get("WEBHOOK_URL", "").strip()
+        or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    ).rstrip("/")
+
+    if webhook_base:
+        port = int(os.environ.get("PORT", "10000"))
+        path = "hook/" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
+        log.info("تشغيل ويب هوك على بورت %s", port)
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=port,
+            url_path=f"/{path}",
+            webhook_url=f"{webhook_base}/{path}",
+            allowed_updates=["message", "callback_query"],
+        )
+    else:
+        # لو البوت كان شغال أونلاين قبل كده، لازم نشيل الويب هوك عشان الـ polling يشتغل
+        try:
+            asyncio.run(Bot(token).delete_webhook(drop_pending_updates=False))
+        except Exception as exc:  # noqa: BLE001 - مش مشكلة لو فشلت، هنكمل polling
+            log.warning("مش قادر أشيل الويب هوك القديم: %s", exc)
+        log.info("تشغيل polling محلي")
+        app.run_polling(allowed_updates=["message", "callback_query"])
+
+
+if __name__ == "__main__":
+    main()
